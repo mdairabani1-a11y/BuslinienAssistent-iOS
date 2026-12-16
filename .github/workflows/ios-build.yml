@@ -59,3 +59,23 @@ jobs:
           name: BuslinienAssistent-iOS-IPA
           path: BuslinienAssistent-unsigned.ipa
           retention-days: 30
+
+      - name: Build Simulator .app.zip (for Appetize.io Browser Preview)
+        run: |
+          xcodebuild build \
+            -project BuslinienAssistent.xcodeproj \
+            -scheme BuslinienAssistent \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -derivedDataPath build-sim \
+            CODE_SIGNING_ALLOWED=NO
+          ditto -c -k --sequesterRsrc --keepParent \
+            "build-sim/Build/Products/Release-iphonesimulator/BuslinienAssistent.app" \
+            BuslinienAssistent-Simulator.app.zip
+
+      - name: Upload Appetize.io Simulator Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BuslinienAssistent-Appetize-Simulator
+          path: BuslinienAssistent-Simulator.app.zip
+          retention-days: 30
