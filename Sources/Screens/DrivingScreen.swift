@@ -20,6 +20,9 @@ struct DrivingScreen: View {
     @State private var showStopsSheet = false
     @State private var showControlsSheet = false
     @State private var showReportSheet = false
+    @State private var showIncidentSheet = false
+    @State private var showEndSuggestions = false
+    @State private var incidentToast: String? = nil
 
     var body: some View {
         ZStack {
@@ -60,11 +63,43 @@ struct DrivingScreen: View {
                     .padding(.horizontal, 10)
                     .padding(.bottom, 6)
             }
+
+            if let toast = incidentToast {
+                VStack {
+                    Text(toast)
+                        .font(.footnote.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(TransitColor.navy.opacity(0.94), in: Capsule())
+                        .padding(.top, 100)
+                    Spacer()
+                }
+            }
+
+            if showEndSuggestions {
+                EndOfLineSuggestionsOverlay(
+                    currentRoute: route,
+                    allRoutes: appState.routes,
+                    onPick: { nextRoute in
+                        showEndSuggestions = false
+                        appState.startDriving(route: nextRoute)
+                    },
+                    onHome: {
+                        showEndSuggestions = false
+                        appState.stopDriving()
+                    },
+                    onDismiss: { showEndSuggestions = false }
+                )
+            }
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             let eng = NavigationEngine(route: route)
             engine = eng
+            locationProvider.onSimulationFinished = {
+                showEndSuggestions = true
+            }
             locationProvider.startGPS()
         }
         .onDisappear {
@@ -102,9 +137,21 @@ struct DrivingScreen: View {
                     showControlsSheet = false
                 },
                 onCycleSpeed: { locationProvider.cycleSimSpeed() },
+                onTrafficReport: { showControlsSheet = false; showIncidentSheet = true },
                 onReport: { showControlsSheet = false; showReportSheet = true }
             )
             .presentationDetents([.medium])
+        }
+        .sheet(isPresented: $showIncidentSheet) {
+            IncidentReportSheet { label in
+                showIncidentSheet = false
+                incidentToast = "Verkehrsmeldung gesendet: \(label)"
+                Task {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    incidentToast = nil
+                }
+            }
+            .presentationDetents([.height(310)])
         }
         .sheet(isPresented: $showReportSheet) {
             QuickProblemReportSheet(route: route, location: locationProvider.currentLocation)
@@ -343,6 +390,7 @@ private struct DrivingQuickControlsSheet: View {
     let onOverview: () -> Void
     let onToggleSim: () -> Void
     let onCycleSpeed: () -> Void
+    let onTrafficReport: () -> Void
     let onReport: () -> Void
 
     var body: some View {
@@ -354,11 +402,11 @@ private struct DrivingQuickControlsSheet: View {
                 tile(title: vehicleStyle == .modernBus ? "Bus 3D" : "Pfeil 3D", icon: "bus.fill", active: vehicleStyle == .modernBus) {
                     vehicleStyle = vehicleStyle == .modernBus ? .navigationDart : .modernBus
                 }
+                tile(title: "Stau / Vorfall", icon: "exclamationmark.triangle.fill", active: false, action: onTrafficReport)
+                tile(title: "Melden", icon: "flag.fill", active: false, action: onReport)
                 tile(title: isSimulating ? "Stop Sim" : "Start Sim", icon: isSimulating ? "stop.fill" : "play.fill", active: isSimulating, action: onToggleSim)
                 if isSimulating {
                     tile(title: "Tempo \(Int(simSpeed))x", icon: "gauge.with.needle.fill", active: true, action: onCycleSpeed)
-                } else {
-                    tile(title: "Melden", icon: "flag.fill", active: false, action: onReport)
                 }
             }
             .padding(16)
@@ -433,5 +481,106 @@ private struct QuickProblemReportSheet: View {
         _ = await RouteRepository.shared.submitProblemReport(report)
         sending = false
         dismiss()
+    }
+}
+
+private struct IncidentReportSheet: View {
+    let onReport: (String) -> Void
+    private let items: [(String, String, Color)] = [
+        ("Gesperrte Straße", "nosign", TransitColor.red),
+        ("Stau", "car.2.fill", TransitColor.amber),
+        ("Unfall", "exclamationmark.triangle.fill", Color.orange),
+        ("Baustelle", "wrench.and.screwdriver.fill", TransitColor.haltestelleYellow)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                ForEach(items, id: \.0) { label, icon, color in
+                    Button { onReport(label) } label: {
+                        VStack(spacing: 8) {
+                            Image(systemName: icon)
+                                .font(.title2.bold())
+                                .foregroundStyle(color)
+                            Text(label)
+                                .font(.subheadline.bold())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
+                        .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
+                        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(color.opacity(0.45), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(16)
+            .navigationTitle("Verkehrsmeldung")
+        }
+    }
+}
+
+private struct EndOfLineSuggestionsOverlay: View {
+    let currentRoute: BusRoute
+    let allRoutes: [BusRoute]
+    let onPick: (BusRoute) -> Void
+    let onHome: () -> Void
+    let onDismiss: () -> Void
+
+    private var suggestions: [(BusRoute, Double)] {
+        guard let endPt = currentRoute.points.last else { return [] }
+        return allRoutes
+            .filter { $0.id != currentRoute.id && !$0.points.isEmpty }
+            .map { r in
+                let st = r.points[0]
+                let d = GeoMath.haversineMeters(lat1: endPt.latitude, lon1: endPt.longitude, lat2: st.latitude, lon2: st.longitude)
+                return (r, d)
+            }
+            .sorted { $0.1 < $1.1 }
+            .prefix(3)
+            .map { $0 }
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.55).ignoresSafeArea().onTapGesture(perform: onDismiss)
+            TransitCard(accentColor: TransitColor.emerald) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Ende der Linie").font(.title3.weight(.black))
+                        Text("Wie geht's weiter?").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(.secondary)
+                    }
+                }
+                if suggestions.isEmpty {
+                    Text("Keine weiteren Linien gespeichert.").font(.subheadline).foregroundStyle(.secondary)
+                } else {
+                    ForEach(suggestions, id: \.0.id) { cand, meters in
+                        Button { onPick(cand) } label: {
+                            HStack(spacing: 10) {
+                                TransitLineBadge(lineNumber: cand.lineBadge, compact: true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(cand.routeBodyName).font(.subheadline.bold()).lineLimit(1)
+                                    Text(meters < 300 ? "Startet hier — Rückfahrt?" : "Start \(GeoMath.formatDistanceDE(meters)) entfernt")
+                                        .font(.caption)
+                                        .foregroundStyle(meters < 300 ? TransitColor.emerald : .secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "play.circle.fill").font(.title2).foregroundStyle(TransitColor.emerald)
+                            }
+                            .padding(10)
+                            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Button("Zur Startseite", action: onHome)
+                    .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity)
+            }
+            .padding(20)
+        }
     }
 }

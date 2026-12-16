@@ -287,34 +287,154 @@ actor RouteRepository {
         }
     }
 
-    // MARK: - OpenStreetMap Overpass Bus Line Import
+    // MARK: - OpenStreetMap Nominatim + Multi-Mirror Overpass Bus Line Import
+
+    private static let overpassMirrors = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter"
+    ]
+
+    struct DiscoveredBusLine: Identifiable, Hashable, Sendable {
+        let id: String
+        let ref: String
+        let sampleName: String
+        let variantCount: Int
+    }
+
+    private func geocodeCityBBox(_ city: String) async -> (south: Double, west: Double, north: Double, east: Double)? {
+        var comps = URLComponents(string: "https://nominatim.openstreetmap.org/search")!
+        comps.queryItems = [
+            URLQueryItem(name: "q", value: "\(city), Deutschland"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "limit", value: "1")
+        ]
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("BuslinienAssistent-iOS/1.0 (contact: buslinien-assistent)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let first = arr.first,
+              let bb = first["boundingbox"] as? [String], bb.count == 4,
+              let s = Double(bb[0]), let n = Double(bb[1]),
+              let w = Double(bb[2]), let e = Double(bb[3]) else {
+            return nil
+        }
+        // Expand bbox slightly (~3 km) so regional bus lines starting/ending at the border are included
+        let pad = 0.03
+        return (s - pad, w - pad, n + pad, e + pad)
+    }
+
+    private func runOverpassQuery(_ query: String) async throws -> [String: Any] {
+        var lastError: Error = NSError(domain: "Overpass", code: -1, userInfo: [NSLocalizedDescriptionKey: "Overpass-Server nicht erreichbar"])
+        var formComps = URLComponents()
+        formComps.queryItems = [URLQueryItem(name: "data", value: query)]
+        let bodyData = (formComps.percentEncodedQuery ?? "").data(using: .utf8)
+
+        for mirror in Self.overpassMirrors {
+            guard let url = URL(string: mirror) else { continue }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 35
+            req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            req.setValue("BuslinienAssistent-iOS/1.0", forHTTPHeaderField: "User-Agent")
+            req.httpBody = bodyData
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                   let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    return root
+                }
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    /// Discovers all bus line numbers available in a German city via Nominatim + Overpass.
+    func discoverBusLinesInCity(_ city: String) async throws -> [DiscoveredBusLine] {
+        let cleanCity = city.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCity.isEmpty else { return [] }
+
+        let query: String
+        if let bb = await geocodeCityBBox(cleanCity) {
+            query = """
+            [out:json][timeout:25];
+            relation["route"="bus"]["ref"](\(bb.south),\(bb.west),\(bb.north),\(bb.east));
+            out tags;
+            """
+        } else {
+            let escaped = cleanCity.replacingOccurrences(of: "\"", with: "")
+            query = """
+            [out:json][timeout:25];
+            area["name"~"\(escaped)",i]["boundary"="administrative"]->.a;
+            relation["route"="bus"]["ref"](area.a);
+            out tags;
+            """
+        }
+
+        let root = try await runOverpassQuery(query)
+        let elements = root["elements"] as? [[String: Any]] ?? []
+        var grouped: [String: (name: String, count: Int)] = [:]
+        for el in elements {
+            guard let tags = el["tags"] as? [String: String],
+                  let ref = tags["ref"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !ref.isEmpty else { continue }
+            let from = tags["from"] ?? ""
+            let to = tags["to"] ?? ""
+            let label = (!from.isEmpty && !to.isEmpty) ? "\(from) → \(to)" : (tags["name"] ?? "Linie \(ref)")
+            if let existing = grouped[ref] {
+                grouped[ref] = (existing.name, existing.count + 1)
+            } else {
+                grouped[ref] = (label, 1)
+            }
+        }
+        return grouped.map { ref, info in
+            DiscoveredBusLine(id: ref, ref: ref, sampleName: info.name, variantCount: info.count)
+        }.sorted { a, b in
+            a.ref.localizedStandardCompare(b.ref) == .orderedAscending
+        }
+    }
 
     func importBusLineFromOSM(city: String, lineRef: String) async throws -> [BusRoute] {
         let cleanCity = city.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanLine = lineRef.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanCity.isEmpty, !cleanLine.isEmpty else { return [] }
+        let safeLine = cleanLine.replacingOccurrences(of: "\"", with: "")
 
-        let query = """
-        [out:json][timeout:30];
-        area["name"~"\(cleanCity)",i]["boundary"="administrative"]->.searchArea;
-        (
-          relation["route"="bus"]["ref"="\(cleanLine)"](area.searchArea);
-        );
-        out body;
-        >;
-        out skel qt;
-        """
-        var req = URLRequest(url: URL(string: "https://overpass-api.de/api/interpreter")!)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 35
-        req.httpBody = "data=\(query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")".data(using: .utf8)
+        let query: String
+        if let bb = await geocodeCityBBox(cleanCity) {
+            query = """
+            [out:json][timeout:30];
+            (
+              relation["route"="bus"]["ref"~"^\(safeLine)$",i](\(bb.south),\(bb.west),\(bb.north),\(bb.east));
+            )->.rels;
+            .rels out body;
+            .rels >;
+            out body qt;
+            """
+        } else {
+            let safeCity = cleanCity.replacingOccurrences(of: "\"", with: "")
+            query = """
+            [out:json][timeout:30];
+            area["name"~"\(safeCity)",i]["boundary"="administrative"]->.searchArea;
+            (
+              relation["route"="bus"]["ref"~"^\(safeLine)$",i](area.searchArea);
+            )->.rels;
+            .rels out body;
+            .rels >;
+            out body qt;
+            """
+        }
 
-        let (data, _) = try await URLSession.shared.data(for: req)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let elements = root["elements"] as? [[String: Any]] else { return [] }
+        let root = try await runOverpassQuery(query)
+        guard let elements = root["elements"] as? [[String: Any]] else { return [] }
 
-        var nodes: [Int64: (lat: Double, lon: Double, name: String?)] = [:]
-        var ways: [Int64: (nodes: [Int64], street: String?, junction: String?)] = [:]
+        var nodes: [Int64: (lat: Double, lon: Double, name: String?, isSignal: Bool)] = [:]
+        var ways: [Int64: (nodes: [Int64], street: String?, junction: String?, maxspeed: Int?)] = [:]
         var relations: [[String: Any]] = []
 
         for el in elements {
@@ -324,11 +444,13 @@ actor RouteRepository {
             switch type {
             case "node":
                 if let lat = el["lat"] as? Double, let lon = el["lon"] as? Double {
-                    nodes[id] = (lat, lon, tags["name"])
+                    let isSig = tags["highway"] == "traffic_signals"
+                    nodes[id] = (lat, lon, tags["name"], isSig)
                 }
             case "way":
                 let nds = (el["nodes"] as? [NSNumber])?.map(\.int64Value) ?? []
-                ways[id] = (nds, tags["name"], tags["junction"])
+                let speed = Int((tags["maxspeed"] ?? "").components(separatedBy: CharacterSet.decimalDigits.inverted).joined())
+                ways[id] = (nds, tags["name"], tags["junction"], speed)
             case "relation":
                 relations.append(el)
             default: break
@@ -347,7 +469,7 @@ actor RouteRepository {
 
             let members = rel["members"] as? [[String: Any]] ?? []
             var stopNodes: [(lat: Double, lon: Double, name: String)] = []
-            var points: [RoutePoint] = []
+            var orderedWaySegments: [(nodes: [Int64], street: String?, junction: String?, maxspeed: Int?)] = []
 
             for m in members {
                 let mType = m["type"] as? String ?? ""
@@ -355,24 +477,54 @@ actor RouteRepository {
                 let role = m["role"] as? String ?? ""
                 if mType == "node", role.contains("stop") || role.contains("platform"), let n = nodes[mRef] {
                     stopNodes.append((n.lat, n.lon, n.name ?? "Haltestelle"))
-                } else if mType == "way", let w = ways[mRef] {
-                    for nid in w.nodes {
-                        guard let n = nodes[nid] else { continue }
-                        if let last = points.last, last.latitude == n.lat && last.longitude == n.lon { continue }
-                        points.append(RoutePoint(
-                            latitude: n.lat,
-                            longitude: n.lon,
-                            junctionType: w.junction,
-                            streetName: w.street
-                        ))
+                } else if mType == "way", !role.contains("platform"), let w = ways[mRef], w.nodes.count >= 2 {
+                    orderedWaySegments.append(w)
+                }
+            }
+
+            // Stitch ways continuously head-to-tail (reversing backward OSM ways automatically)
+            var points: [RoutePoint] = []
+            var signals: [[Double]] = []
+            var lastNodeId: Int64? = nil
+
+            for (segIdx, seg) in orderedWaySegments.enumerated() {
+                var nds = seg.nodes
+                if let prev = lastNodeId {
+                    if nds.last == prev && nds.first != prev {
+                        nds.reverse()
                     }
+                } else if segIdx + 1 < orderedWaySegments.count {
+                    let nextSeg = orderedWaySegments[segIdx + 1].nodes
+                    if (nds.first == nextSeg.first || nds.first == nextSeg.last) &&
+                       !(nds.last == nextSeg.first || nds.last == nextSeg.last) {
+                        nds.reverse()
+                    }
+                }
+                lastNodeId = nds.last
+
+                for nid in nds {
+                    guard let n = nodes[nid] else { continue }
+                    if n.isSignal {
+                        let tooClose = signals.contains { s in
+                            GeoMath.haversineMeters(lat1: s[0], lon1: s[1], lat2: n.lat, lon2: n.lon) <= 35.0
+                        }
+                        if !tooClose { signals.append([n.lat, n.lon]) }
+                    }
+                    if let last = points.last, last.latitude == n.lat && last.longitude == n.lon { continue }
+                    points.append(RoutePoint(
+                        latitude: n.lat,
+                        longitude: n.lon,
+                        junctionType: seg.junction,
+                        streetName: seg.street,
+                        maxSpeedKmh: seg.maxspeed
+                    ))
                 }
             }
 
             // Attach nearest OSM stops to route points
             for stop in stopNodes {
                 var bestIdx = -1
-                var bestDist = 45.0
+                var bestDist = 60.0
                 for i in points.indices {
                     let d = GeoMath.haversineMeters(lat1: stop.lat, lon1: stop.lon, lat2: points[i].latitude, lon2: points[i].longitude)
                     if d < bestDist { bestDist = d; bestIdx = i }
@@ -388,7 +540,8 @@ actor RouteRepository {
                 id: "osm_\(relId)",
                 name: title,
                 description: "OpenStreetMap Import\nStadt: \(cleanCity.uppercased())",
-                points: points
+                points: points,
+                trafficSignals: signals
             )
             await saveRoute(route, uploadToCloud: true)
             imported.append(route)

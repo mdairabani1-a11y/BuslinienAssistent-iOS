@@ -243,8 +243,8 @@ struct MapLibreDrivingView: UIViewRepresentable {
             layer.fillExtrusionColor = NSExpression(forConstantValue: lastIsDark
                 ? UIColor(red: 0.10, green: 0.15, blue: 0.25, alpha: 1)
                 : UIColor(red: 0.90, green: 0.91, blue: 0.94, alpha: 1))
-            if let routeCasing = style.layer(withIdentifier: "drv-route-casing") {
-                style.insertLayer(layer, below: routeCasing)
+            if let routeHalo = style.layer(withIdentifier: "drv-route-halo") ?? style.layer(withIdentifier: "drv-route-casing") {
+                style.insertLayer(layer, below: routeHalo)
             } else {
                 style.addLayer(layer)
             }
@@ -257,11 +257,22 @@ struct MapLibreDrivingView: UIViewRepresentable {
             let routeSrc = MLNShapeSource(identifier: "drv-route-src", shape: routeLine, options: nil)
             style.addSource(routeSrc)
 
+            // Outer ambient glow halo
+            let halo = MLNLineStyleLayer(identifier: "drv-route-halo", source: routeSrc)
+            halo.lineJoin = NSExpression(forConstantValue: "round")
+            halo.lineCap = NSExpression(forConstantValue: "round")
+            halo.lineColor = NSExpression(forConstantValue: lastIsDark
+                ? UIColor(red: 0.05, green: 0.65, blue: 0.91, alpha: 0.36)
+                : UIColor(red: 0.17, green: 0.50, blue: 1.0, alpha: 0.25))
+            halo.lineWidth = NSExpression(forConstantValue: 20)
+            halo.lineBlur = NSExpression(forConstantValue: 6)
+            style.addLayer(halo)
+
             let casing = MLNLineStyleLayer(identifier: "drv-route-casing", source: routeSrc)
             casing.lineJoin = NSExpression(forConstantValue: "round")
             casing.lineCap = NSExpression(forConstantValue: "round")
             casing.lineColor = NSExpression(forConstantValue: UIColor(red: 0.05, green: 0.23, blue: 0.55, alpha: 1))
-            casing.lineWidth = NSExpression(forConstantValue: 13)
+            casing.lineWidth = NSExpression(forConstantValue: 13.5)
             style.addLayer(casing)
 
             let fill = MLNLineStyleLayer(identifier: "drv-route-line", source: routeSrc)
@@ -270,8 +281,43 @@ struct MapLibreDrivingView: UIViewRepresentable {
             fill.lineColor = NSExpression(forConstantValue: lastIsDark
                 ? UIColor(red: 0.22, green: 0.63, blue: 1.0, alpha: 1)
                 : UIColor(red: 0.17, green: 0.50, blue: 1.0, alpha: 1))
-            fill.lineWidth = NSExpression(forConstantValue: 9)
+            fill.lineWidth = NSExpression(forConstantValue: 9.5)
             style.addLayer(fill)
+
+            // Subtle glossy center highlight
+            let core = MLNLineStyleLayer(identifier: "drv-route-core", source: routeSrc)
+            core.lineJoin = NSExpression(forConstantValue: "round")
+            core.lineCap = NSExpression(forConstantValue: "round")
+            core.lineColor = NSExpression(forConstantValue: UIColor(red: 0.88, green: 0.96, blue: 1.0, alpha: 0.42))
+            core.lineWidth = NSExpression(forConstantValue: 2.5)
+            style.addLayer(core)
+
+            // Directional white chevrons (>>>) spaced every 45m along the route
+            if let total = routeCumDist.last, total > 60 {
+                var chevFeats: [MLNPointFeature] = []
+                var d = 35.0
+                while d < total - 25 {
+                    if let (lat, lon, brg) = localTangentOnRoute(at: d) {
+                        let f = MLNPointFeature()
+                        f.coordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                        f.attributes = ["bearing": brg]
+                        chevFeats.append(f)
+                    }
+                    d += 45.0
+                }
+                if !chevFeats.isEmpty {
+                    style.setImage(Self.makeChevronImage(), forName: "drv-chevron-icon")
+                    let chevSrc = MLNShapeSource(identifier: "drv-chevrons-src", features: chevFeats, options: nil)
+                    style.addSource(chevSrc)
+                    let chevLayer = MLNSymbolStyleLayer(identifier: "drv-chevrons-layer", source: chevSrc)
+                    chevLayer.iconImageName = NSExpression(forConstantValue: "drv-chevron-icon")
+                    chevLayer.iconRotation = NSExpression(forKeyPath: "bearing")
+                    chevLayer.iconRotationAlignment = NSExpression(forConstantValue: "map")
+                    chevLayer.iconAllowsOverlap = NSExpression(forConstantValue: true)
+                    chevLayer.iconScale = NSExpression(forConstantValue: 0.72)
+                    style.addLayer(chevLayer)
+                }
+            }
 
             // Traveled muted trail
             let traveledSrc = MLNShapeSource(identifier: "drv-traveled-src", shape: nil, options: nil)
@@ -453,6 +499,21 @@ struct MapLibreDrivingView: UIViewRepresentable {
                     UIColor.white.withAlphaComponent(0.55).setFill()
                     UIBezierPath(ovalIn: CGRect(x: rect.minX + 1.8, y: rect.minY + 1.5, width: 2.6, height: 2.6)).fill()
                 }
+            }
+        }
+
+        static func makeChevronImage() -> UIImage {
+            let size = CGSize(width: 18, height: 18)
+            return UIGraphicsImageRenderer(size: size).image { _ in
+                let p = UIBezierPath()
+                p.move(to: CGPoint(x: 4, y: 12))
+                p.addLine(to: CGPoint(x: 9, y: 5))
+                p.addLine(to: CGPoint(x: 14, y: 12))
+                p.lineWidth = 2.6
+                p.lineCapStyle = .round
+                p.lineJoinStyle = .round
+                UIColor.white.withAlphaComponent(0.92).setStroke()
+                p.stroke()
             }
         }
 

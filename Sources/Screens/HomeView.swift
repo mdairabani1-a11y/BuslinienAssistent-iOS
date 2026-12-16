@@ -176,6 +176,13 @@ struct HomeView: View {
 private struct RoutePlateCard: View {
     @EnvironmentObject private var appState: AppState
     let route: BusRoute
+    @State private var showDetails = false
+
+    private var shareText: String {
+        guard let data = try? JSONEncoder().encode(route),
+              let json = String(data: data, encoding: .utf8) else { return route.name }
+        return "Buslinien Assistent — \(route.name)\n\(json)"
+    }
 
     var body: some View {
         let isFav = appState.favoriteRouteIds.contains(route.id)
@@ -208,6 +215,12 @@ private struct RoutePlateCard: View {
                         .foregroundStyle(isFav ? TransitColor.amber : .secondary)
                 }
                 Menu {
+                    Button { showDetails = true } label: {
+                        Label("Haltestellen & Details", systemImage: "list.bullet")
+                    }
+                    ShareLink(item: shareText) {
+                        Label("Linie teilen", systemImage: "square.and.arrow.up")
+                    }
                     Button(role: .destructive) {
                         Task { await appState.deleteRoute(id: route.id) }
                     } label: {
@@ -219,15 +232,71 @@ private struct RoutePlateCard: View {
                 }
             }
 
-            Button {
-                appState.startDriving(route: route)
-            } label: {
-                Label("Fahrt starten", systemImage: "location.north.fill")
-                    .font(.subheadline.bold())
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 8) {
+                Button {
+                    appState.startDriving(route: route)
+                } label: {
+                    Label("Fahrt starten", systemImage: "location.north.fill")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(TransitColor.blue)
+
+                Button { showDetails = true } label: {
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.subheadline.bold())
+                }
+                .buttonStyle(.bordered)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(TransitColor.blue)
+        }
+        .sheet(isPresented: $showDetails) {
+            RouteDetailsSheet(route: route)
+                .environmentObject(appState)
+        }
+    }
+}
+
+private struct RouteDetailsSheet: View {
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    let route: BusRoute
+
+    var body: some View {
+        let stops = route.points.filter(\.isBusStop)
+        NavigationStack {
+            List {
+                Section("Übersicht") {
+                    LabeledContent("Linie", value: route.lineBadge)
+                    LabeledContent("Strecke", value: GeoMath.formatDistanceDE(route.calculateTotalDistanceMeters()))
+                    LabeledContent("Fahrzeit (ca.)", value: "\(route.estimatedDurationMinutes) Min")
+                    LabeledContent("Haltestellen", value: "\(stops.count)")
+                    LabeledContent("Ampeln", value: "\(route.trafficSignals?.count ?? 0)")
+                }
+                Section("Haltestellen (\(stops.count))") {
+                    if stops.isEmpty {
+                        Text("Keine Haltestellen markiert.").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(stops.enumerated()), id: \.offset) { idx, stop in
+                            HStack(spacing: 10) {
+                                HaltestelleBadge(size: 20)
+                                Text(stop.busStopName ?? "Haltestelle \(idx + 1)")
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(route.routeBodyName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Schließen") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Starten") {
+                        dismiss()
+                        appState.startDriving(route: route)
+                    }.bold()
+                }
+            }
         }
     }
 }
@@ -239,23 +308,74 @@ private struct OSMImportSheet: View {
     @State private var city = ""
     @State private var lineRef = ""
     @State private var isLoading = false
+    @State private var isDiscovering = false
+    @State private var discoveredLines: [RouteRepository.DiscoveredBusLine] = []
     @State private var statusText: String? = nil
+
+    private let quickCities = ["Espelkamp", "Lübbecke", "Minden", "Bielefeld", "Herford", "Osnabrück"]
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("OpenStreetMap Buslinie importieren") {
-                    TextField("Stadt (z. B. Espelkamp, Minden, Bielefeld)", text: $city)
-                    TextField("Liniennummer (z. B. 433, 465, 505)", text: $lineRef)
+                Section("1. Stadt wählen oder eingeben") {
+                    TextField("Stadt (z. B. Espelkamp, Minden, Berlin)", text: $city)
+                        .autocorrectionDisabled()
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(quickCities, id: \.self) { c in
+                                Button(c) {
+                                    city = c
+                                    Task { await discoverLines() }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    Button {
+                        Task { await discoverLines() }
+                    } label: {
+                        HStack {
+                            if isDiscovering { ProgressView() }
+                            Label("Verfügbare Buslinien in dieser Stadt suchen", systemImage: "magnifyingglass")
+                                .font(.subheadline.bold())
+                        }
+                    }
+                    .disabled(isDiscovering || city.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                if let statusText {
-                    Section {
-                        Text(statusText).font(.footnote)
+
+                if !discoveredLines.isEmpty {
+                    Section("Gefundene Linien in \(city) (\(discoveredLines.count))") {
+                        ForEach(discoveredLines) { item in
+                            Button {
+                                lineRef = item.ref
+                                Task { await runImport(targetLine: item.ref) }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    TransitLineBadge(lineNumber: item.ref, compact: true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.sampleName)
+                                            .font(.subheadline.bold())
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text("\(item.variantCount) Richtung(en)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .foregroundStyle(TransitColor.blue)
+                                }
+                            }
+                            .disabled(isLoading)
+                        }
                     }
                 }
-                Section {
+
+                Section("2. Oder Liniennummer direkt importieren") {
+                    TextField("Liniennummer (z. B. 433, 465, 505)", text: $lineRef)
                     Button {
-                        Task { await runImport() }
+                        Task { await runImport(targetLine: lineRef) }
                     } label: {
                         HStack {
                             if isLoading { ProgressView() }
@@ -266,8 +386,14 @@ private struct OSMImportSheet: View {
                     }
                     .disabled(isLoading || city.trimmingCharacters(in: .whitespaces).isEmpty || lineRef.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
+
+                if let statusText {
+                    Section("Status") {
+                        Text(statusText).font(.footnote)
+                    }
+                }
             }
-            .navigationTitle("Linie importieren")
+            .navigationTitle("Buslinie importieren")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Schließen") { dismiss() }
@@ -276,17 +402,31 @@ private struct OSMImportSheet: View {
         }
     }
 
-    private func runImport() async {
-        isLoading = true
-        statusText = "Suche Buslinie in OpenStreetMap…"
+    private func discoverLines() async {
+        isDiscovering = true
+        statusText = "Suche verfügbare Buslinien in \(city)…"
         do {
-            let found = try await RouteRepository.shared.importBusLineFromOSM(city: city, lineRef: lineRef)
+            discoveredLines = try await RouteRepository.shared.discoverBusLinesInCity(city)
+            statusText = discoveredLines.isEmpty
+                ? "Keine Buslinien für \(city) gefunden. Prüfe die Schreibweise."
+                : "\(discoveredLines.count) Buslinien gefunden — tippe einfach auf eine Linie zum Import!"
+        } catch {
+            statusText = "Fehler bei der Suche: \(error.localizedDescription)"
+        }
+        isDiscovering = false
+    }
+
+    private func runImport(targetLine: String) async {
+        isLoading = true
+        statusText = "Lade Linie \(targetLine) aus OpenStreetMap…"
+        do {
+            let found = try await RouteRepository.shared.importBusLineFromOSM(city: city, lineRef: targetLine)
             appState.routes = await RouteRepository.shared.loadLocalRoutes()
             if found.isEmpty {
-                statusText = "Keine passende Buslinie gefunden. Prüfe Stadt & Nummer."
+                statusText = "Keine passende Buslinie \(targetLine) in \(city) gefunden."
             } else {
-                statusText = "\(found.count) Richtung(en) gespeichert und mit deinem Konto synchronisiert!"
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                statusText = "✅ \(found.count) Richtung(en) von Linie \(targetLine) gespeichert & synchronisiert!"
+                try? await Task.sleep(nanoseconds: 1_100_000_000)
                 dismiss()
             }
         } catch {
