@@ -50,7 +50,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
           mkdir -p Payload
-          cp -R "build/Build/Products/Release-iphoneos/Buslinien Assistent.app" Payload/
+          cp -R "build/Build/Products/Release-iphoneos/BuslinienAssistent.app" Payload/
           zip -qr BuslinienAssistent-unsigned.ipa Payload
 
       - name: Upload Unsigned .ipa Artifact
