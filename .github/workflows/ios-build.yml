@@ -1,0 +1,59 @@
+name: Build iOS (Buslinien Assistent)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Sources/**'
+      - 'Tests/**'
+      - 'project.yml'
+      - '.github/workflows/ios-build.yml'
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Resolve Swift Package dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project BuslinienAssistent.xcodeproj \
+            -scheme BuslinienAssistent
+
+      - name: Run iOS Unit Tests (Simulator)
+        run: |
+          xcodebuild test \
+            -project BuslinienAssistent.xcodeproj \
+            -scheme BuslinienAssistent \
+            -destination 'platform=iOS Simulator,name=iPhone 16,OS=latest' \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Unsigned Release .ipa (for AltStore / Sideloadly / Signing)
+        run: |
+          xcodebuild build \
+            -project BuslinienAssistent.xcodeproj \
+            -scheme BuslinienAssistent \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          mkdir -p Payload
+          cp -R "build/Build/Products/Release-iphoneos/Buslinien Assistent.app" Payload/
+          zip -qr BuslinienAssistent-unsigned.ipa Payload
+
+      - name: Upload Unsigned .ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BuslinienAssistent-iOS-IPA
+          path: BuslinienAssistent-unsigned.ipa
+          retention-days: 30
