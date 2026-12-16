@@ -35,6 +35,9 @@ targets:
     dependencies:
       - package: MapLibre
         product: MapLibre
+    scheme:
+      testTargets:
+        - BuslinienAssistentTests
 
   BuslinienAssistentTests:
     type: bundle.unit-test
